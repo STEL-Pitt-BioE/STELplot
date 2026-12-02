@@ -3674,7 +3674,7 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             self.export_layout(chosen, path, self.layout_cols.value(), self.layout_gap.value(),
                                self.layout_letters.isChecked(), self.layout_letter_size.value())
-        except (OSError, ValueError) as exc:
+        except Exception as exc:   # report any failure instead of closing
             QtWidgets.QMessageBox.warning(self, "Layout not saved", str(exc))
             return
         self.last_dir = os.path.dirname(path)
@@ -4245,7 +4245,7 @@ class MainWindow(QtWidgets.QMainWindow):
             path += ext
         try:
             self.save_figure_to(path)
-        except (OSError, ValueError) as exc:
+        except Exception as exc:   # report any failure instead of closing
             QtWidgets.QMessageBox.warning(self, "Export failed", f"The figure was not saved.\n\n{exc}")
             return
         self.last_dir = os.path.dirname(path)
@@ -4736,8 +4736,58 @@ class MainWindow(QtWidgets.QMainWindow):
             "Choose the test before looking at the results, and report it in your Methods.")
 
 
+def error_log_path():
+    """Where unexpected errors are written (next to the style library)."""
+    base = (os.environ.get("STELPLOT_CONFIG_DIR")
+            or QtCore.QStandardPaths.writableLocation(QtCore.QStandardPaths.AppConfigLocation)
+            or os.path.join(os.path.expanduser("~"), ".stelplot"))
+    return os.path.join(base, "stelplot_errors.log")
+
+
+def install_error_handler():
+    """Report unexpected errors in a dialog and a log file instead of closing the app.
+
+    PyQt5 aborts the whole program when Python code run by a button or menu raises an error
+    that nothing catches, unless sys.excepthook has been replaced. This replaces it.
+    """
+    import datetime
+    state = {"showing": False}
+
+    def hook(exc_type, exc, tb):
+        text = "".join(traceback.format_exception(exc_type, exc, tb))
+        path = error_log_path()
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(f"----- {datetime.datetime.now():%Y-%m-%d %H:%M:%S}  {APP_NAME} "
+                         f"{__version__}\n{text}\n")
+        except OSError:
+            path = None
+        if sys.__stderr__ is not None:
+            sys.__stderr__.write(text)
+        if state["showing"] or QtWidgets.QApplication.instance() is None:
+            return
+        state["showing"] = True
+        try:
+            box = QtWidgets.QMessageBox(QtWidgets.QApplication.activeWindow())
+            box.setIcon(QtWidgets.QMessageBox.Warning)
+            box.setWindowTitle("Something went wrong")
+            box.setText("STELplot ran into an error and did not finish that action. Your data and "
+                        "settings are unchanged; save the project before trying again.")
+            box.setInformativeText(f"{exc_type.__name__}: {exc}"
+                                   + (f"\n\nDetails were saved to {path}" if path else ""))
+            box.setDetailedText(text)
+            box.exec_()
+        finally:
+            state["showing"] = False
+
+    sys.excepthook = hook
+    return hook
+
+
 def main(app=None, splash=None):
     """Start STELplot. stelplot_app.py passes in the application and splash it already showed."""
+    install_error_handler()
     if app is None:
         branding.name_mac_menu()
         if hasattr(Qt, "AA_EnableHighDpiScaling"):

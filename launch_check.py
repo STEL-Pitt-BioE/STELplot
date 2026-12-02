@@ -725,6 +725,25 @@ def interface():
                 "separated, stacked, and superimposed bars, horizontal graphs, right Y axis, circle "
                 "heat map, 3D tables (scatter, line, surface, wireframe, bars), custom color schemes")
 
+    # An unexpected error is reported and logged; PyQt5 would otherwise close the app
+    shown = []
+    real_exec = QtWidgets.QMessageBox.exec_
+    QtWidgets.QMessageBox.exec_ = lambda box: shown.append(box.informativeText()) or 0
+    try:
+        hook = gui.install_error_handler()
+        try:
+            raise ModuleNotFoundError("No module named 'matplotlib.backends.backend_svg'")
+        except ModuleNotFoundError:
+            hook(*sys.exc_info())
+    finally:
+        QtWidgets.QMessageBox.exec_ = real_exec
+        sys.excepthook = sys.__excepthook__
+    log = gui.error_log_path()
+    if not (shown and "backend_svg" in shown[0] and os.path.exists(log)
+            and "backend_svg" in open(log, encoding="utf-8").read()):
+        raise RuntimeError("An unexpected error was not shown and logged")
+    done.append("unexpected errors shown and logged instead of closing the app")
+
     win.dirty = False
     win.close()
     return f"{', '.join(done)}; test files written to {out}"

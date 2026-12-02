@@ -339,6 +339,49 @@ def test_volcano_interpret():
           and "Two-way" not in help_)
 
 
+def test_frozen_export_writers():
+    import sys
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    writers = ("backend_svg", "backend_pdf", "backend_ps")
+    check("the plotting module loads the SVG, PDF, and EPS writers, so app builds include them",
+          all(f"matplotlib.backends.{w}" in sys.modules for w in writers))
+    for script in ("build_mac.sh", "build_windows.bat"):
+        text = open(os.path.join(here, script), encoding="utf-8").read()
+        check(f"{script} names the export writers for PyInstaller",
+              all(f"--hidden-import matplotlib.backends.{w}" in text for w in writers))
+
+
+def test_svg_without_needless_clipping():
+    x = np.arange(5.0)
+    Y = np.column_stack([x, x + 1, x + 2])
+    gx, gy = np.meshgrid(x, x)
+    graphs = {
+        "bar graph": lambda f: pl.render_column(f, [("A", np.array([4., 5, 6])), ("B", np.array([6., 7, 8]))],
+                                                pl.ColumnPlotOptions(plot_type="Bar with points")),
+        "grouped bars": lambda f: pl.render_grouped(f, LABELS, NAMES, D, pl.GroupedPlotOptions(show_points=True)),
+        "XY with band": lambda f: pl.render_xy(f, x, [("S", Y)], pl.XYPlotOptions()),
+        "heat map": lambda f: pl.render_grouped(f, LABELS, NAMES, D, pl.GroupedPlotOptions(plot_type=pl.HEAT_MAP)),
+        "3D surface": lambda f: p3.render_xyz(f, gx.ravel(), gy.ravel(), (gx + gy).ravel(), None,
+                                              p3.XYZPlotOptions(plot_type="Surface")),
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        clean = []
+        for name, draw in graphs.items():
+            fig = Figure()
+            draw(fig)
+            path = os.path.join(tmp, "g.svg")
+            pl.save_figure(fig, path)
+            clean.append("clip-path" not in open(path, encoding="utf-8").read())
+        check("SVG exports have no clip paths when nothing crosses the axes "
+              "(no Illustrator 'roundtrip to Tiny' warning)", all(clean))
+        fig = Figure()
+        pl.render_xy(fig, x, [("S", Y)], pl.XYPlotOptions(y_max=3))
+        path = os.path.join(tmp, "cut.svg")
+        pl.save_figure(fig, path)
+        check("data cut off by a Y maximum stay clipped at the axis",
+              "clip-path" in open(path, encoding="utf-8").read())
+
+
 if __name__ == "__main__":
     test_summary_over_points()
     test_grouped_box_and_arrangements()
@@ -350,4 +393,6 @@ if __name__ == "__main__":
     test_custom_colors()
     test_3d()
     test_volcano_interpret()
+    test_frozen_export_writers()
+    test_svg_without_needless_clipping()
     print("\nAll graph type checks passed.")

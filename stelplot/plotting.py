@@ -15,10 +15,17 @@ from dataclasses import dataclass
 from typing import Optional
 
 import numpy as np
+# Export writers. Matplotlib loads these only when a file is saved, so a frozen app (PyInstaller)
+# leaves them out unless they are imported here; exporting SVG, PDF, or EPS then fails.
+import matplotlib.backends.backend_pdf  # noqa: F401
+import matplotlib.backends.backend_ps  # noqa: F401
+import matplotlib.backends.backend_svg  # noqa: F401
+from matplotlib.axis import Axis
 from matplotlib.colors import to_rgba
 from matplotlib.legend_handler import HandlerPatch
 from matplotlib.lines import Line2D
 from matplotlib.patches import Rectangle
+from matplotlib.text import Text
 from matplotlib.ticker import FixedLocator, FuncFormatter, MaxNLocator, NullFormatter
 from matplotlib.transforms import Bbox
 from scipy.stats import gaussian_kde
@@ -1781,6 +1788,55 @@ def _flatten_alpha(fig):
                 artist.set_alpha(None)
 
 
+def _drop_unneeded_clipping(fig):
+    """Turn off clipping for artists that lie entirely inside their axes.
+
+    Matplotlib clips every plotted line, fill, and error bar to the plotting area, which in SVG
+    becomes a clip path on each one; Adobe Illustrator then warns that clipping will be lost on
+    a roundtrip to SVG Tiny. Clipping only matters for artists that cross the axes (for example
+    a Y maximum set below the data), so those keep it and everything else is drawn unclipped.
+    The picture is the same either way. Returns the number of artists changed.
+    """
+    try:
+        renderer = fig._get_renderer()
+    except AttributeError:
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        renderer = FigureCanvasAgg(fig).get_renderer()
+    fig.draw(renderer)   # lay out so extents are final
+    tol = 0.5 * fig.dpi / 72.0   # half a point
+    changed = 0
+    for ax in fig.axes:
+        if not ax.get_visible():
+            continue
+        box = ax.bbox
+        for axis in (ax.xaxis, ax.yaxis):   # grid lines are drawn only inside the axes
+            for tick in axis.get_major_ticks() + axis.get_minor_ticks():
+                if tick.gridline.get_clip_on():
+                    tick.gridline.set_clip_on(False)
+                    changed += 1
+        for artist in ax.get_children():
+            if artist is ax.patch or not artist.get_visible() or not artist.get_clip_on():
+                continue
+            if artist.get_clip_path() is not None or isinstance(artist, (Axis, Text)):
+                continue
+            try:
+                ext = artist.get_window_extent(renderer)
+                if not np.all(np.isfinite([ext.x0, ext.y0, ext.x1, ext.y1])):
+                    # Error bar lines report no extent; measure their data limits instead
+                    ext = artist.get_datalim(ax.transData).transformed(ax.transData)
+                    pad = max(float(np.max(np.atleast_1d(artist.get_linewidth()))), 0.0)
+                    ext = ext.padded(pad * fig.dpi / 144.0)
+            except Exception:
+                continue
+            if not np.all(np.isfinite([ext.x0, ext.y0, ext.x1, ext.y1])):
+                continue
+            if (ext.x0 >= box.x0 - tol and ext.x1 <= box.x1 + tol
+                    and ext.y0 >= box.y0 - tol and ext.y1 <= box.y1 + tol):
+                artist.set_clip_on(False)
+                changed += 1
+    return changed
+
+
 def save_figure(fig, path, author="Daniel Shiwarski", title="", trim=True, transparent=False,
                 dpi=600):
     """Save a figure with lab settings. Vector formats keep editable text.
@@ -1801,6 +1857,7 @@ def save_figure(fig, path, author="Daniel Shiwarski", title="", trim=True, trans
         meta = {"Author": author, "Title": title, "Creator": creator}
     elif ext == ".svg":
         meta = {"Creator": author, "Title": title, "Description": f"Created with {creator}"}
+        _drop_unneeded_clipping(fig)
     elif ext == ".png":
         meta = {"Author": author, "Title": title, "Software": creator}
         kwargs["dpi"] = dpi

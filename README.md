@@ -1,7 +1,7 @@
 # STELplot
 
 Plotting and statistics for the Shiwarski Tissue Engineering Lab.
-Author: Daniel Shiwarski. Version 1.9.0.
+Author: Daniel Shiwarski. Version 1.9.1.
 
 STELplot covers the everyday Prism workflow: type, paste, or import data; pick a graph and a test; and export a lab-formatted figure that opens cleanly in Adobe Illustrator.
 
