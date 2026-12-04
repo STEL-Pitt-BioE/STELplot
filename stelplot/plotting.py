@@ -50,6 +50,7 @@ XY_PLOT_TYPES = ["Points and lines", AREA, VOLCANO]
 HISTOGRAM = "Frequency distribution"
 HEAT_MAP = "Heat map"
 # Prism's arrangements for grouped bars: side by side, one block per data set, stacked, overlapping
+MAX_ROW_LABELS = 80   # grouped graphs show at most this many row labels
 ARRANGEMENTS = ["Interleaved", "Separated", "Stacked", "Superimposed"]
 ORIENTATIONS = ["Vertical", "Horizontal"]
 HEAT_SHAPES = ["Squares", "Circles"]
@@ -1306,12 +1307,16 @@ def render_grouped(fig, row_labels, col_names, D, opts, result=None, color_sourc
             if arrangement == "Superimposed" and opts.bar_style == "Filled":
                 face = _opaque(face)   # overlapping see-through fills would mix colors
             heights = means[:, c] - (0 if stacked else base)
-            for r in np.nonzero(ok)[0]:
-                # Superimposed: shorter bars sit in front of taller ones
-                z = 1.1 + 0.4 * rank[r, c] / max(C - 1, 1) if arrangement == "Superimposed" else 1
-                target.bar(xs[r], heights[r], bottom=bottoms[r, c] if stacked else base, width=bar_w,
-                           facecolor=face, edgecolor=color,
-                           linewidth=thin if opts.bar_style == "Filled" else lw, zorder=z)
+            edge_w = thin if opts.bar_style == "Filled" else lw
+            if arrangement == "Superimposed":
+                for r in np.nonzero(ok)[0]:
+                    # Shorter bars sit in front of taller ones, so each bar is drawn on its own
+                    z = 1.1 + 0.4 * rank[r, c] / max(C - 1, 1)
+                    target.bar(xs[r], heights[r], bottom=base, width=bar_w, facecolor=face,
+                               edgecolor=color, linewidth=edge_w, zorder=z)
+            elif ok.any():
+                target.bar(xs[ok], heights[ok], bottom=bottoms[ok, c] if stacked else base,
+                           width=bar_w, facecolor=face, edgecolor=color, linewidth=edge_w, zorder=1)
             handles.append(Rectangle((0, 0), 1, 1, facecolor=face, edgecolor=color,
                                      linewidth=thin))
         elif area:
@@ -1365,16 +1370,25 @@ def render_grouped(fig, row_labels, col_names, D, opts, result=None, color_sourc
                                             capthick=lw, zorder=Z_SUMMARY + z_off), opts)
         if show_points:
             ypp = y_per_pt_of(c)
+            px, py = [], []
             for r in range(R):
                 v = finite(Dp[r, c])
                 if v.size == 0:
                     continue
                 offs = (np.zeros(v.size) if line else
                         _swarm_offsets(v, ms * ypp, 1.41 * ms * x_per_pt, bar_w * 0.4))
-                _scatter(target, xs[r] + offs, v, color, marker_for(opts.marker, c, st), ms, filled,
-                         st, Z_POINTS)
+                px.append(xs[r] + offs)
+                py.append(v)
+            if px:   # one call per data set: far faster than one per row on large tables
+                _scatter(target, np.concatenate(px), np.concatenate(py), color,
+                         marker_for(opts.marker, c, st), ms, filled, st, Z_POINTS)
 
     _reference_lines(ax, opts, st, log_y=log_y)
+    if len(ticks) > MAX_ROW_LABELS:   # thousands of labels cannot be read and take seconds to lay out
+        step = int(np.ceil(len(ticks) / MAX_ROW_LABELS))
+        fig.stel_notes.append(f"{len(ticks)} rows: every {step}th row label is shown so the "
+                              "labels stay readable.")
+        ticks, tick_labels = list(ticks)[::step], list(tick_labels)[::step]
     ax.set_xticks(ticks)
     if opts.rotate_labels:
         ax.set_xticklabels(tick_labels, rotation=45, ha="right", rotation_mode="anchor")

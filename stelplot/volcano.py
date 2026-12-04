@@ -19,6 +19,7 @@ from scipy import stats
 
 from .stats_engine import finite
 
+
 TESTS = ["Welch's t test", "Unpaired t test (equal SD)"]
 P_INPUTS = ["P value", "-log10(P)"]
 STATUS = ("Down", "Not sig", "Up")
@@ -41,24 +42,42 @@ def row_tests(A, B, test=TESTS[0], already_log=False):
     difference of means; otherwise it is log2 of the ratio of means, which needs both means
     above zero. Rows with fewer than two values in either group get no P value.
     """
+    A = np.asarray(A, float).reshape(len(A), -1)
+    B = np.asarray(B, float).reshape(len(B), -1)
     n = A.shape[0]
     fc = np.full(n, np.nan)
     p = np.full(n, np.nan)
-    for r in range(n):
-        a, b = finite(A[r]), finite(B[r])
-        if not (a.size and b.size):
-            continue
-        ma, mb = float(np.mean(a)), float(np.mean(b))
+    if n == 0:
+        return fc, p
+    # All rows at once (one t test per row, same formulas as scipy.stats.ttest_ind)
+    fa, fb = np.isfinite(A), np.isfinite(B)
+    na, nb = fa.sum(axis=1), fb.sum(axis=1)
+    with np.errstate(all="ignore"):
+        ma = np.where(fa, A, 0.0).sum(axis=1) / na
+        mb = np.where(fb, B, 0.0).sum(axis=1) / nb
+        both = (na > 0) & (nb > 0)
         if already_log:
-            fc[r] = mb - ma
-        elif ma > 0 and mb > 0:
-            fc[r] = math.log2(mb / ma)
-        if a.size >= 2 and b.size >= 2:
-            if np.ptp(a) == 0 and np.ptp(b) == 0:
-                p[r] = 1.0 if ma == mb else 0.0
-            else:
-                with np.errstate(all="ignore"):
-                    p[r] = float(stats.ttest_ind(b, a, equal_var=test != TESTS[0]).pvalue)
+            fc[both] = (mb - ma)[both]
+        else:
+            pos = both & (ma > 0) & (mb > 0)
+            fc[pos] = np.log2(mb[pos] / ma[pos])
+        va = np.where(fa, (A - ma[:, None]) ** 2, 0.0).sum(axis=1) / (na - 1)
+        vb = np.where(fb, (B - mb[:, None]) ** 2, 0.0).sum(axis=1) / (nb - 1)
+        const_a = np.where(fa, A, -np.inf).max(axis=1) == np.where(fa, A, np.inf).min(axis=1)
+        const_b = np.where(fb, B, -np.inf).max(axis=1) == np.where(fb, B, np.inf).min(axis=1)
+        tested = (na >= 2) & (nb >= 2)
+        flat = tested & const_a & const_b
+        p[flat] = np.where(ma[flat] == mb[flat], 1.0, 0.0)
+        run = tested & ~flat
+        if test == TESTS[0]:   # Welch
+            sa, sb = va / na, vb / nb
+            se2 = sa + sb
+            df = se2 ** 2 / (sa ** 2 / (na - 1) + sb ** 2 / (nb - 1))
+        else:
+            df = (na + nb - 2).astype(float)
+            se2 = ((na - 1) * va + (nb - 1) * vb) / df * (1.0 / na + 1.0 / nb)
+        t = (mb - ma) / np.sqrt(se2)
+        p[run] = 2 * stats.t.sf(np.abs(t[run]), df[run])
     return fc, p
 
 

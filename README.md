@@ -1,7 +1,7 @@
 # STELplot
 
 Plotting and statistics for the Shiwarski Tissue Engineering Lab.
-Author: Daniel Shiwarski. Version 1.9.1.
+Author: Daniel Shiwarski. Version 1.9.2.
 
 STELplot covers the everyday Prism workflow: type, paste, or import data; pick a graph and a test; and export a lab-formatted figure that opens cleanly in Adobe Illustrator.
 
@@ -14,6 +14,8 @@ STELplot covers the everyday Prism workflow: type, paste, or import data; pick a
 **Grouped data (two-way).** Prism-style grouped table. Ordinary two-way ANOVA (Type III) and two-way repeated-measures ANOVA with Prism's matching layouts ("matched values spread across a row" or "stacked in a subcolumn"). Comparisons within rows, against the first column, or within columns, with Šídák or Tukey correction.
 
 **XY data.** Replicates per series, shaded error bands or error bars, filled or open markers, and curve fits (linear, 4PL dose-response, one-phase decay, one-phase association).
+
+**Large tables.** Statistics rerun only when the data or statistics settings change; styling a graph reuses the last results. For very large tables, turn off **Live update** (above the graph) and click **Update graph** (Cmd+R) when ready, or turn off **Run statistics automatically** (above the results) and click **Run statistics** (Shift+Cmd+R). Exports, Copy results, and Interpret always use current statistics.
 
 **Prism-style results.** One-way and two-way ANOVA results, multiple comparisons, and test details use Prism's sheet layout on screen and in CSV export.
 
@@ -92,7 +94,7 @@ Other palettes: Lab template, Okabe-Ito, Tol muted, Tol bright, Lab navy/blue, a
 
 ## Testing status
 
-Automated checks pass in nine scripts (run `python launch_check.py` for the current count):
+Automated checks pass in ten scripts (run `python launch_check.py` for the current count):
 
 - `tests/test_core.py` (66): column statistics against SciPy, curve fits, export formats, exact axis lengths and preset text settings, Prism-like axis ranges.
 - `tests/test_anova.py` (36): two-way, mixed, and repeated-measures ANOVA against independent textbook formulas.
@@ -102,6 +104,7 @@ Automated checks pass in nine scripts (run `python launch_check.py` for the curr
 - `tests/test_custom_style.py`: marker shapes on every graph type, custom style validation, export of custom line widths and colors, and saving and reloading the style library.
 - `tests/test_features.py`: confidence levels, cell-by-cell comparisons, the main-effects model, Prism-style rounding, dashed error bars, EPS, transformations, plain-language summaries and warnings, layout sheets, theme contrast, and saved methods.
 - `tests/test_graph_types.py`: summary lines over points, grouped box plots, stacked, superimposed, and separated bars, area plots, horizontal graphs, right Y axes, volcano statistics (Welch's t test per row against SciPy, Benjamini-Hochberg adjustment against the step-up procedure by hand) and labels, circle heat maps, custom color schemes, and every 3D graph type and color choice.
+- `tests/test_performance.py`: the fast two-way ANOVA (fit on cell means and sizes) against a fit on every value for hundreds of unbalanced designs, the all-rows volcano t tests against SciPy row by row, and drawing time for large grouped graphs.
 - `tests/test_palette.py` (6): CIEDE2000 against published test pairs, and the Journal palette scores above.
 
 Also checked against Prism 11 results stored in a lab .prism file (not shipped; place it in `tests/fixtures/private/` to rerun): Welch's t test (difference B - A, CI, SE), ordinary one-way ANOVA with Tukey for unequal n (540 to 3,241), ordinary two-way ANOVA including the difference between column means, and RM one-way ANOVA with the Geisser-Greenhouse correction followed by Tukey's test.

@@ -2,6 +2,7 @@
 
 __author__ = "Daniel Shiwarski"
 
+import hashlib
 import json
 import math
 import os
@@ -173,6 +174,51 @@ class DataGrid(QtWidgets.QTableWidget):
         self.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
         self.setAlternatingRowColors(True)
         self.itemChanged.connect(self._on_item_changed)
+        # Values read from the grid are kept until any cell, header, or size changes
+        self.generation = 0
+        self._cache = {}
+        m = self.model()
+        for sig in (m.dataChanged, m.headerDataChanged, m.rowsInserted, m.rowsRemoved,
+                    m.columnsInserted, m.columnsRemoved, m.modelReset, m.layoutChanged,
+                    m.rowsMoved, m.columnsMoved):
+            sig.connect(self._invalidate)
+
+    def _invalidate(self, *_):
+        self.generation += 1
+        self._cache.clear()
+
+    def _cached(self, key, make):
+        if key not in self._cache:
+            self._cache[key] = make()
+        return self._cache[key]
+
+    def _scan(self):
+        """One pass over every cell: numbers (NaN if blank, invalid, or excluded), the
+        excluded and flagged cells, and the text matrix."""
+        n_r, n_c = self.rowCount(), self.columnCount()
+        values = np.full((n_r, n_c), np.nan)
+        texts = [[""] * n_c for _ in range(n_r)]
+        excluded, flagged = [], []
+        for r in range(n_r):
+            row = texts[r]
+            for c in range(n_c):
+                item = self.item(r, c)
+                if item is None:
+                    continue
+                text = item.text()
+                row[c] = text
+                if item.data(EXCLUDED_ROLE):
+                    excluded.append([r, c])
+                elif text:
+                    values[r, c] = parse_number(text)[0]
+                if item.data(FLAG_ROLE):
+                    flagged.append([r, c])
+        while texts and not any(t.strip() for t in texts[-1]):
+            texts.pop()
+        return {"values": values, "texts": texts, "excluded": excluded, "flagged": flagged}
+
+    def _scanned(self, part):
+        return self._cached("scan", self._scan)[part]
 
     # ----- cell helpers
     def _on_item_changed(self, item):
@@ -214,8 +260,7 @@ class DataGrid(QtWidgets.QTableWidget):
         self._validate(item)
 
     def flagged_cells(self):
-        return [[r, c] for r in range(self.rowCount()) for c in range(self.columnCount())
-                if self.is_flagged(self.item(r, c))]
+        return [list(rc) for rc in self._scanned("flagged")]
 
     def clear_flags(self):
         for r, c in self.flagged_cells():
@@ -255,12 +300,7 @@ class DataGrid(QtWidgets.QTableWidget):
             self.item(r, c).setForeground(QtGui.QBrush(EXCLUDED_COLOR))
 
     def excluded_cells(self):
-        out = []
-        for r in range(self.rowCount()):
-            for c in range(self.columnCount()):
-                if self.is_excluded(self.item(r, c)):
-                    out.append([r, c])
-        return out
+        return [list(rc) for rc in self._scanned("excluded")]
 
     def set_selection_excluded(self, flag):
         """Exclude or include the selected values. Returns how many cells changed."""
@@ -350,22 +390,16 @@ class DataGrid(QtWidgets.QTableWidget):
         self._validate(item)
 
     def column_values(self, c):
-        out = np.full(self.rowCount(), np.nan)
-        for r in range(self.rowCount()):
-            item = self.item(r, c)
-            if item is not None and not self.is_excluded(item):
-                out[r] = parse_number(item.text())[0]
-        return out
+        values = self._scanned("values")
+        if not 0 <= c < values.shape[1]:
+            return np.full(self.rowCount(), np.nan)
+        return values[:, c].copy()
 
     def column_has_text(self, c):
         return any(self.cell_text(r, c).strip() for r in range(self.rowCount()))
 
     def to_matrix(self):
-        rows = [[self.cell_text(r, c) for c in range(self.columnCount())]
-                for r in range(self.rowCount())]
-        while rows and not any(t.strip() for t in rows[-1]):
-            rows.pop()
-        return rows
+        return [list(row) for row in self._scanned("texts")]
 
     def load_matrix(self, matrix, min_rows=DEFAULT_ROWS, excluded=None, flagged=None):
         self._suspend = True
@@ -2685,6 +2719,30 @@ class DataTable:
         return {"kind": self.kind, "title": self.title, "data": self.panel.state(),
                 "options": self.opts.state(), "frozen": self.frozen, "outliers": self.outlier_record}
 
+    BIG_KEYS = ("cells", "excluded", "flagged")
+
+    def state_json(self):
+        """state() as JSON for undo. The cell data is serialized again only after the grid
+        changes, so changing a graph setting on a large table stays fast."""
+        data = self.panel.state()
+        big = {k: data.pop(k) for k in self.BIG_KEYS if k in data}
+        gen = self.panel.grid.generation
+        cached = getattr(self, "_big_json", None)
+        if cached is None or cached[0] != gen:
+            cached = (gen, json.dumps(big, sort_keys=True)[1:-1])
+            self._big_json = cached
+        data_json = _join_json(json.dumps(data, sort_keys=True), cached[1])
+        head = {"kind": self.kind, "title": self.title, "options": self.opts.state(),
+                "frozen": self.frozen, "outliers": self.outlier_record}
+        return _join_json(json.dumps(head, sort_keys=True), '"data": ' + data_json)
+
+
+def _join_json(obj_json, members):
+    """Add serialized members ('"key": value, ...') to a serialized JSON object."""
+    if not members:
+        return obj_json
+    return obj_json[:-1] + (", " if obj_json != "{}" else "") + members + "}"
+
 
 def _card():
     frame = QtWidgets.QFrame()
@@ -2696,6 +2754,10 @@ def _heading(text):
     label = QtWidgets.QLabel(text)
     label.setProperty("role", "heading")
     return label
+
+
+STATS_PAUSED = ("Statistics are waiting: Run statistics automatically is off.\n"
+                "Click Run statistics (Shift+Cmd+R) to analyze the current data and settings.")
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -2721,6 +2783,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._style_error = str(exc)
 
         # Redraw and undo timers exist before any table is added
+        self._pending_update = False   # settings changed while Live update is off
+        self._stats_stale = False      # statistics wait for Run statistics
+        self._force_stats = False
         self.timer = QtCore.QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.setInterval(200)
@@ -2853,6 +2918,16 @@ class MainWindow(QtWidgets.QMainWindow):
         top_bar.addSpacing(12)
         top_bar.addWidget(_hint("Zoom"))
         top_bar.addWidget(self.zoom_combo)
+        top_bar.addSpacing(12)
+        self.live_check = QtWidgets.QCheckBox("Live update")
+        self.live_check.setChecked(self.settings.value("live_update", True, type=bool))
+        self.live_check.setToolTip("Redraw the graph as you change data and settings. Turn off for "
+                                   "very large tables, then click Update graph (Cmd+R) to redraw.")
+        self.live_check.toggled.connect(self.set_live_update)
+        top_bar.addWidget(self.live_check)
+        self.update_btn = _button("Update graph", lambda: self.refresh(),
+                                  "Redraw the graph with the current data and settings (Cmd+R)")
+        top_bar.addWidget(self.update_btn)
         top_bar.addStretch(1)
         top_bar.addWidget(_hint("Shown at export size. Axis lengths are exact."))
         self.plot_scroll = QtWidgets.QScrollArea()
@@ -2871,6 +2946,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.results.setLineWrapMode(QtWidgets.QPlainTextEdit.NoWrap)
         res_bar = QtWidgets.QHBoxLayout()
         res_bar.addWidget(_heading("Results"))
+        res_bar.addSpacing(12)
+        self.auto_stats_check = QtWidgets.QCheckBox("Run statistics automatically")
+        self.auto_stats_check.setChecked(self.settings.value("auto_stats", True, type=bool))
+        self.auto_stats_check.setToolTip(
+            "Rerun the statistics whenever the data or statistics settings change. Turn off for "
+            "very large tables, then click Run statistics. Graph styling never reruns them.")
+        self.auto_stats_check.toggled.connect(self.set_auto_stats)
+        res_bar.addWidget(self.auto_stats_check)
+        self.run_stats_btn = _button("Run statistics", self.run_statistics,
+                                     "Analyze the current data and settings (Shift+Cmd+R)")
+        res_bar.addWidget(self.run_stats_btn)
         res_bar.addStretch(1)
         res_bar.addWidget(_button("Interpret", self.show_interpret,
                                   "What this analysis does and how to read it"))
@@ -3430,27 +3516,78 @@ class MainWindow(QtWidgets.QMainWindow):
             groups = t.panel.get_groups(keys)
             if not groups:
                 return None
-            result = se.run_column_stats(groups, t.opts.get("test"), t.opts.get("comparisons"),
-                                         gg=t.opts.get("gg"), conf=t.opts.get("conf") / 100)
+            result = self._column_stats(t, groups, force=True)
             pl.render_column(fig, groups, opts, result)
         elif t.kind == "grouped":
             labels, names, block = t.panel.get_grouped(keys)
             if not names or not np.isfinite(block).any():
                 return None
-            g = t.opts
-            result = (anova.run_grouped(labels, names, block, design=g.get("design"),
-                                        comparisons=g.get("comparisons"), correction=g.get("correction"),
-                                        gg=g.get("gg"), model=g.get("model"))
-                      if g.get("analysis") != "None" else None)
+            result = self._grouped_stats(t, labels, names, block, force=True)
             pl.render_grouped(fig, labels, names, block, opts, result, self._color_source(t))
         else:
             x, series = t.panel.get_xy(keys)
             if not series:
                 return None
-            fits = ([se.fit_curve(name, x, y, opts.fit_model) for name, y in series]
-                    if opts.fit_model != "None" else [])
+            fits = self._xy_fits(t, x, series, opts, force=True)
             pl.render_xy(fig, x, series, opts, fits, t.panel.row_title_list())
         return fig
+
+    # ----- statistics, run only when the data or statistics settings change
+    STALE = object()
+
+    def _stats_cached(self, t, parts, compute, force=False):
+        """Reuse the table's last result while its inputs are unchanged. Without
+        Run statistics automatically, new results wait for Run statistics (returns STALE)."""
+        h = hashlib.sha1()
+        for part in parts:
+            if isinstance(part, np.ndarray):
+                h.update(repr((part.shape, part.dtype.str)).encode())
+                h.update(np.ascontiguousarray(part).tobytes())
+            else:
+                h.update(repr(part).encode())
+            h.update(b"|")
+        key = h.hexdigest()
+        cached = getattr(t, "stats_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        if not (force or self._force_stats or self.auto_stats_on()):
+            self._stats_stale = True
+            return self.STALE
+        result = compute()
+        t.stats_cache = (key, result)
+        return result
+
+    def _column_stats(self, t, groups, force=False):
+        if not groups:
+            return None
+        g = t.opts
+        parts = ["column", g.get("test"), g.get("comparisons"), g.get("gg"), g.get("conf")]
+        for name, vals in groups:
+            parts += [name, vals]
+        return self._stats_cached(t, parts, lambda: se.run_column_stats(
+            groups, g.get("test"), g.get("comparisons"), gg=g.get("gg"), conf=g.get("conf") / 100),
+            force)
+
+    def _grouped_stats(self, t, labels, names, block, force=False):
+        g = t.opts
+        # Volcano plots run their own per-row tests, so the two-way ANOVA is skipped
+        if g.get("analysis") == "None" or g.get("plot_type") == pl.VOLCANO:
+            return None
+        settings = [g.get(k) for k in ("design", "comparisons", "correction", "gg", "model")]
+        return self._stats_cached(t, ["grouped", labels, names, block] + settings,
+                                  lambda: anova.run_grouped(
+                                      labels, names, block, design=settings[0],
+                                      comparisons=settings[1], correction=settings[2],
+                                      gg=settings[3], model=settings[4]), force)
+
+    def _xy_fits(self, t, x, series, opts, force=False):
+        if opts.fit_model == "None" or opts.plot_type == pl.VOLCANO:
+            return []
+        parts = ["xy", opts.fit_model, x]
+        for name, y in series:
+            parts += [name, y]
+        return self._stats_cached(t, parts, lambda: [se.fit_curve(name, x, y, opts.fit_model)
+                                                      for name, y in series], force)
 
     def _color_source(self, t):
         """For circle heat maps colored by another grouped table: (row labels, names, values)."""
@@ -3922,7 +4059,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_title()
 
     def _mark_changed(self, *_):
-        self.timer.start()
+        if self.live_update_on():
+            self.timer.start()
+        elif not self._pending_update:
+            self._pending_update = True
+            self._update_live_widgets()
         if self._restoring:
             return
         self._set_dirty(True)
@@ -3931,10 +4072,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _snapshot(self):
         """(full state JSON, comparison key). The key ignores which table is showing."""
-        st = self.project_state()
-        full = json.dumps(st, sort_keys=True)
+        st = self.project_state(with_tables=False)
+        tables = '"tables": [' + ", ".join(t.state_json() for t in self.tables) + "]"
+        full = _join_json(json.dumps(st, sort_keys=True), tables)
         st.pop("active_table", None)
-        return full, json.dumps(st, sort_keys=True)
+        return full, _join_json(json.dumps(st, sort_keys=True), tables)
 
     def _reset_history(self):
         self.commit_timer.stop()
@@ -3992,7 +4134,66 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setWindowTitle(f"{name}{'*' if self.dirty else ''} - {APP_NAME}")
 
     # ----- drawing
-    def refresh(self):
+    def live_update_on(self):
+        return self.live_check.isChecked() if hasattr(self, "live_check") else True
+
+    def auto_stats_on(self):
+        return self.auto_stats_check.isChecked() if hasattr(self, "auto_stats_check") else True
+
+    def set_live_update(self, on):
+        on = bool(on)
+        for w in (self.live_check, getattr(self, "live_action", None)):
+            if w is not None and w.isChecked() != on:
+                w.setChecked(on)
+        self.settings.setValue("live_update", on)
+        if on and self._pending_update:
+            self.refresh()
+        self._update_live_widgets()
+
+    def set_auto_stats(self, on):
+        on = bool(on)
+        for w in (self.auto_stats_check, getattr(self, "auto_stats_action", None)):
+            if w is not None and w.isChecked() != on:
+                w.setChecked(on)
+        self.settings.setValue("auto_stats", on)
+        if on and self._stats_stale and not self._pending_update:
+            self.refresh()
+        self._update_live_widgets()
+
+    def run_statistics(self, *_):
+        self.refresh(force_stats=True)
+        self.statusBar().showMessage("Statistics updated.", 3000)
+
+    def _ensure_current(self):
+        """Before copying or interpreting results: apply waiting changes and statistics."""
+        if self._pending_update or self._stats_stale:
+            self.refresh(force_stats=True)
+
+    def _update_live_widgets(self):
+        if not hasattr(self, "update_btn"):
+            return
+        live, auto = self.live_update_on(), self.auto_stats_on()
+        self.update_btn.setVisible(not live)
+        self.update_btn.setText("Update graph \u2022" if self._pending_update else "Update graph")
+        self.run_stats_btn.setVisible(not auto)
+        for btn, hot in ((self.update_btn, self._pending_update),
+                         (self.run_stats_btn, self._stats_stale)):
+            if (btn.property("cta") == "1") != hot:
+                btn.setProperty("cta", "1" if hot else "")
+                btn.style().unpolish(btn)
+                btn.style().polish(btn)
+
+    def refresh(self, force_stats=False):
+        self._pending_update = False
+        self._stats_stale = False
+        self._force_stats = bool(force_stats)
+        try:
+            self._refresh()
+        finally:
+            self._force_stats = False
+            self._update_live_widgets()
+
+    def _refresh(self):
         if self.layout_mode():
             self.layout_timer.start()
         try:
@@ -4029,9 +4230,10 @@ class MainWindow(QtWidgets.QMainWindow):
         if keys is None:
             return
         groups = t.panel.get_groups(keys)
-        result = (se.run_column_stats(groups, t.opts.get("test"), t.opts.get("comparisons"),
-                                      gg=t.opts.get("gg"), conf=t.opts.get("conf") / 100)
-                  if groups else None)
+        result = self._column_stats(t, groups)
+        stale = result is self.STALE
+        if stale:
+            result = None
         pl.render_column(self.fig, groups, opts, result)
         self._paper()
         self._fit_canvas(*self.fig.get_size_inches())
@@ -4039,7 +4241,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.last = {"kind": "column", "groups": groups, "opts": opts, "result": result,
                      "title": t.title,
                      "draw": lambda fig: pl.render_column(fig, groups, opts, result)}
-        report = se.column_report(result, opts.error, t.title) + self._excluded_note(t)
+        report = (STATS_PAUSED if stale else se.column_report(result, opts.error, t.title)) + \
+            self._excluded_note(t)
         freq = getattr(self.fig, "stel_frequency", None) if opts.plot_type == pl.HISTOGRAM else None
         if freq:
             report = pl.frequency_text(freq) + "\n\n" + report
@@ -4053,12 +4256,10 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         labels, names, block = t.panel.get_grouped(keys)
         g = t.opts
-        result = None
-        if g.get("analysis") != "None":
-            result = anova.run_grouped(labels, names, block, design=g.get("design"),
-                                       comparisons=g.get("comparisons"),
-                                       correction=g.get("correction"), gg=g.get("gg"),
-                                       model=g.get("model"))
+        result = self._grouped_stats(t, labels, names, block)
+        stale = result is self.STALE
+        if stale:
+            result = None
         source = self._color_source(t)
         pl.render_grouped(self.fig, labels, names, block, opts, result, source)
         self._paper()
@@ -4082,8 +4283,9 @@ class MainWindow(QtWidgets.QMainWindow):
         elif result is None:
             cells = anova.cell_table(*anova.clean_grouped(labels, names, block))
             rows = [[rl, cn, n, se.fmt(m), se.fmt(sd), se.fmt(sm)] for rl, cn, n, m, sd, sm in cells]
-            self.results.setPlainText("Cell statistics\n" + anova._table(
-                rows, ["Row", "Data set", "n", "Mean", "SD", "SEM"]) + self._excluded_note(t))
+            self.results.setPlainText((STATS_PAUSED + "\n\n" if stale else "") + "Cell statistics\n" +
+                                      anova._table(rows, ["Row", "Data set", "n", "Mean", "SD", "SEM"]) +
+                                      self._excluded_note(t))
         else:
             if (result.ok and result.comparisons and opts.annotation != "None"
                     and g.get("comparisons") in ("Compare rows within each column", anova.CELLS)):
@@ -4099,8 +4301,10 @@ class MainWindow(QtWidgets.QMainWindow):
         if keys is None:
             return
         x, series = t.panel.get_xy(keys)
-        fits = ([se.fit_curve(name, x, y, opts.fit_model) for name, y in series]
-                if opts.fit_model != "None" else [])
+        fits = self._xy_fits(t, x, series, opts)
+        stale = fits is self.STALE
+        if stale:
+            fits = []
         titles = t.panel.row_title_list()
         pl.render_xy(self.fig, x, series, opts, fits, titles)
         self._paper()
@@ -4116,7 +4320,8 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         if series:
             counts = [(name, int(pl.xy_summary(x, y, opts.error)[0].size)) for name, y in series]
-            self.results.setPlainText(se.xy_report(fits, opts.error, counts) + self._excluded_note(t))
+            self.results.setPlainText((STATS_PAUSED + "\n\n" if stale else "") +
+                                      se.xy_report(fits, opts.error, counts) + self._excluded_note(t))
             self._show_summary(*interpret.xy_summary(fits, x), t)
         else:
             self.results.setPlainText("Enter X values in the first column and Y replicates beside them.")
@@ -4191,6 +4396,7 @@ class MainWindow(QtWidgets.QMainWindow):
         return out
 
     def show_interpret(self, *_):
+        self._ensure_current()
         dlg = QtWidgets.QDialog(self)
         dlg.setWindowTitle("Interpret results")
         lay = QtWidgets.QVBoxLayout(dlg)
@@ -4228,7 +4434,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ----- export
     def export_figure(self):
-        self.refresh()
+        self.refresh(force_stats=True)
         if not self._has_data():
             QtWidgets.QMessageBox.information(self, "Nothing to export", "Enter data to make a graph first.")
             return
@@ -4262,7 +4468,7 @@ class MainWindow(QtWidgets.QMainWindow):
         return path
 
     def export_results(self):
-        self.refresh()
+        self.refresh(force_stats=True)
         if not self._has_data():
             QtWidgets.QMessageBox.information(self, "Nothing to export", "Enter data first.")
             return
@@ -4306,12 +4512,14 @@ class MainWindow(QtWidgets.QMainWindow):
         return path
 
     def copy_results(self):
+        self._ensure_current()
         text, warnings = self._summary
         head = (text + "\n\n" if text else "") + "".join(f"Note: {w}\n" for w in warnings)
         QtWidgets.QApplication.clipboard().setText((head + "\n" if head else "") + self.results.toPlainText())
         self.statusBar().showMessage("Results copied", 4000)
 
     def copy_methods(self):
+        self._ensure_current()
         if not self._has_data():
             return
         opts = self.last["opts"]
@@ -4355,15 +4563,17 @@ class MainWindow(QtWidgets.QMainWindow):
                 f"{vt['counts']['Down']} down). Volcano plots were made in {APP_NAME} {__version__}.")
 
     # ----- projects
-    def project_state(self):
-        return {"app": APP_NAME, "version": __version__, "format": 2,
-                "active_table": max(0, self.table_list.currentRow()),
-                "tables": [t.state() for t in self.tables],
-                "export": {"author": self.author_edit.text(), "trim": self.trim_check.isChecked(),
-                           "transparent": self.transparent_check.isChecked()},
-                "styles": self._styles_in_use(),
-                "palettes": self._palettes_in_use(),
-                "layout": self.layout_state() if hasattr(self, "layout_picker") else {}}
+    def project_state(self, with_tables=True):
+        st = {"app": APP_NAME, "version": __version__, "format": 2,
+              "active_table": max(0, self.table_list.currentRow()),
+              "export": {"author": self.author_edit.text(), "trim": self.trim_check.isChecked(),
+                         "transparent": self.transparent_check.isChecked()},
+              "styles": self._styles_in_use(),
+              "palettes": self._palettes_in_use(),
+              "layout": self.layout_state() if hasattr(self, "layout_picker") else {}}
+        if with_tables:
+            st["tables"] = [t.state() for t in self.tables]
+        return st
 
     @staticmethod
     def _legacy_tables(st):
@@ -4591,6 +4801,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self._action(an, "Transform data...", self.transform_dialog, "Ctrl+T")
         self._action(an, "Identify outliers...", self.outliers_dialog, "Ctrl+Shift+O")
         an.addSeparator()
+        self._action(an, "Run statistics", self.run_statistics, "Ctrl+Shift+R")
+        self.auto_stats_action = QtWidgets.QAction("Run statistics automatically", self)
+        self.auto_stats_action.setCheckable(True)
+        self.auto_stats_action.setChecked(self.auto_stats_on())
+        self.auto_stats_action.toggled.connect(self.set_auto_stats)
+        an.addAction(self.auto_stats_action)
+        an.addSeparator()
         self._action(an, "Apply settings from another table...", self.clone_settings_dialog)
         self._action(an, "Save settings as method...", self.save_method_dialog)
         self._action(an, "Apply method...", self.apply_method_dialog)
@@ -4611,6 +4828,13 @@ class MainWindow(QtWidgets.QMainWindow):
         v.addSeparator()
         self._action(v, "Next table", lambda: self.select_relative(1), "Ctrl+]")
         self._action(v, "Previous table", lambda: self.select_relative(-1), "Ctrl+[")
+        v.addSeparator()
+        self.live_action = QtWidgets.QAction("Live update", self)
+        self.live_action.setCheckable(True)
+        self.live_action.setChecked(self.live_update_on())
+        self.live_action.toggled.connect(self.set_live_update)
+        v.addAction(self.live_action)
+        self._action(v, "Update graph", lambda: self.refresh(), "Ctrl+R")
         v.addSeparator()
         self._action(v, "Default zoom (150%)", lambda: self.zoom_combo.setCurrentIndex(
             list(ZOOMS).index("150%")), "Ctrl+0")

@@ -106,12 +106,6 @@ def helmert(a):
     return M
 
 
-def _sse(X, y):
-    beta, _res, rank, _sv = np.linalg.lstsq(X, y, rcond=None)
-    r = y - X @ beta
-    return float(r @ r), int(rank)
-
-
 def _hyp_ss(L, B, XtX_inv):
     """Trace of the hypothesis SSCP matrix for L B = 0."""
     LB = L @ B
@@ -329,28 +323,41 @@ def _ordinary(res, row_labels, col_names, D, comparisons, correction, model=FULL
         res.message = "Every row and data set combination needs at least one value. Empty: " + \
             ", ".join(empty[:6])
         return
-    A = effect_code(rr, R)
-    B = effect_code(cc, C)
     replicated = n_obs > R * C
     fit_interaction = replicated and model != MAIN_EFFECTS
-    terms = {}
+    # Every term in the model is constant within a cell, so the fit uses cell means and
+    # sizes: the same sums of squares as fitting every value, in a fraction of the time.
+    sums = np.zeros((R, C))
+    np.add.at(sums, (rr, cc), y)
+    cmean = sums / counts
+    ss_within = float(np.sum((y - cmean[rr, cc]) ** 2))
+    add_fit = _additive_fit(cmean, counts)
+    sse_add = ss_within + float(np.sum(counts * (cmean - add_fit) ** 2))
     if fit_interaction:
-        terms["Interaction"] = np.column_stack([A[:, i] * B[:, j]
-                                                for i in range(R - 1) for j in range(C - 1)])
-    terms["Row factor"] = A
-    terms["Column factor"] = B
-    ones = np.ones(n_obs)
-    sse_full, rank = _sse(np.column_stack([ones] + list(terms.values())), y)
+        sse_full, rank = ss_within, R * C
+    else:
+        sse_full, rank = sse_add, R + C - 1
     df_err = n_obs - rank
     if df_err <= 0:
         res.ok, res.message = False, "Not enough values to estimate the residual error."
         return
     mse = sse_full / df_err
     ss_total = float(np.sum((y - y.mean()) ** 2))
-    for name, cols in terms.items():
-        others = [ones] + [v for key, v in terms.items() if key != name]
-        sse_red, _ = _sse(np.column_stack(others), y)
-        res.rows.append(_f_row(name, sse_red - sse_full, cols.shape[1], mse, df_err, ss_total))
+    terms = {}
+    if fit_interaction:
+        terms["Interaction"] = (sse_add - ss_within, (R - 1) * (C - 1))
+        # Type III main effects: equality of the unweighted marginal means
+        terms["Row factor"] = (_marginal_ss(cmean, counts), R - 1)
+        terms["Column factor"] = (_marginal_ss(cmean.T, counts.T), C - 1)
+    else:
+        col_only = sums.sum(axis=0) / counts.sum(axis=0)
+        row_only = sums.sum(axis=1) / counts.sum(axis=1)
+        sse_no_row = ss_within + float(np.sum(counts * (cmean - col_only[None, :]) ** 2))
+        sse_no_col = ss_within + float(np.sum(counts * (cmean - row_only[:, None]) ** 2))
+        terms["Row factor"] = (sse_no_row - sse_add, R - 1)
+        terms["Column factor"] = (sse_no_col - sse_add, C - 1)
+    for name, (ss, df) in terms.items():
+        res.rows.append(_f_row(name, max(ss, 0.0), df, mse, df_err, ss_total))
     res.rows.append(AnovaRow("Residual", sse_full, df_err, mse,
                              pct=100 * sse_full / ss_total if ss_total else NAN))
     res.rows.append(AnovaRow("Total", ss_total, n_obs - 1))
@@ -378,6 +385,32 @@ def _ordinary(res, row_labels, col_names, D, comparisons, correction, model=FULL
         _posthoc_pooled(res, row_labels, col_names, D, comparisons, correction, mse, df_err)
 
 
+def _additive_fit(cmean, counts):
+    """Fitted cell values a_r + b_c of the weighted (cell size) additive model."""
+    N = counts.astype(float)
+    Nr, Nc = N.sum(axis=1), N.sum(axis=0)
+    S = (N * cmean).sum(axis=1)
+    T = (N * cmean).sum(axis=0)
+    M = np.diag(Nc) - N.T @ (N / Nr[:, None])
+    rhs = T - N.T @ (S / Nr)
+    b = np.linalg.lstsq(M, rhs, rcond=None)[0]
+    a = (S - N @ b) / Nr
+    return a[:, None] + b[None, :]
+
+
+def _marginal_ss(cmean, counts):
+    """Type III sum of squares for the row factor of a cell-means model.
+
+    Tests that the unweighted row means are equal; each row mean has variance
+    proportional to sum(1 / n) / C^2 over its cells.
+    """
+    C = cmean.shape[1]
+    m = cmean.mean(axis=1)
+    w = 1.0 / ((1.0 / counts).sum(axis=1) / C ** 2)
+    center = float(np.sum(w * m) / np.sum(w))
+    return float(np.sum(w * (m - center) ** 2))
+
+
 def _cell_design(r_idx, c_idx, R, C, interaction):
     A = effect_code(r_idx, R)
     B = effect_code(c_idx, C)
@@ -395,12 +428,15 @@ def _cells_posthoc(res, row_labels, col_names, rr, cc, y, counts, correction, ms
     they come from the additive fit, as in Prism.
     """
     R, C = len(row_labels), len(col_names)
-    X = _cell_design(rr, cc, R, C, interaction)
-    XtX_inv = np.linalg.pinv(X.T @ X)
-    beta = XtX_inv @ X.T @ y
     cells = [(r, c) for r in range(R) for c in range(C)]
     Xc = _cell_design(np.array([r for r, _ in cells]), np.array([c for _, c in cells]), R, C,
                       interaction)
+    # X'X and X'y summed by cell (identical to the value-level design, much faster)
+    n = np.array([counts[r, c] for r, c in cells], float)
+    sums = np.zeros((R, C))
+    np.add.at(sums, (rr, cc), y)
+    XtX_inv = np.linalg.pinv(Xc.T @ (Xc * n[:, None]))
+    beta = XtX_inv @ (Xc.T @ np.array([sums[r, c] for r, c in cells]))
     pred = Xc @ beta
     items = []
     for a in range(len(cells)):

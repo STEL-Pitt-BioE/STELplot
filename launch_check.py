@@ -725,6 +725,92 @@ def interface():
                 "separated, stacked, and superimposed bars, horizontal graphs, right Y axis, circle "
                 "heat map, 3D tables (scatter, line, surface, wireframe, bars), custom color schemes")
 
+    # Large tables: cached grid reads, statistics only when needed, Live update switch
+    saved_live, saved_auto = win.live_update_on(), win.auto_stats_on()
+    real_run = gui.anova.run_grouped
+    calls = []
+    gui.anova.run_grouped = lambda *a, **k: calls.append(1) or real_run(*a, **k)
+    try:
+        win.set_live_update(True)
+        win.set_auto_stats(True)
+        fast = win.add_table("grouped")
+        fast.panel.load_example()
+        grid = fast.panel.grid
+        win.refresh()
+        grid.set_cell_text(0, 1, "123")
+        if grid.column_values(1)[0] != 123:
+            raise RuntimeError("An edited cell was not read again")
+        grid._set_excluded(grid.item(0, 1), True)
+        if not np.isnan(grid.column_values(1)[0]) or [0, 1] not in grid.excluded_cells():
+            raise RuntimeError("An excluded cell was still read as a value")
+        grid._set_excluded(grid.item(0, 1), False)
+        n_before = grid.rowCount()
+        grid.setRowCount(n_before + 3)
+        if grid.column_values(1).size != n_before + 3:
+            raise RuntimeError("Added rows were not read")
+        win.refresh()
+        n = len(calls)
+        fast.opts.set("palette", list(ls.PALETTES)[-1])
+        fast.opts.set("y_label", "Styling only")
+        win.refresh()
+        if len(calls) != n:
+            raise RuntimeError("Changing graph styling reran the two-way ANOVA")
+        fast.opts.set("comparisons", "Compare columns within each row")
+        win.refresh()
+        if len(calls) != n + 1:
+            raise RuntimeError("Changing a statistics setting did not rerun the ANOVA")
+        # Statistics on request
+        win.set_auto_stats(False)
+        grid.set_cell_text(1, 1, "50")
+        win.refresh()
+        if len(calls) != n + 1 or "Run statistics" not in win.results.toPlainText() \
+                or not win.run_stats_btn.isVisibleTo(win) or not win._stats_stale:
+            raise RuntimeError("Statistics ran automatically while that was turned off")
+        win.run_statistics()
+        if len(calls) != n + 2 or "ANOVA" not in win.results.toPlainText() or win._stats_stale:
+            raise RuntimeError("Run statistics did not analyze the data")
+        grid.set_cell_text(2, 1, "51")
+        win.refresh()
+        win.copy_results()
+        if len(calls) != n + 3:
+            raise RuntimeError("Copy results used statistics that were out of date")
+        win.set_auto_stats(True)
+        # Volcano plots skip the two-way ANOVA
+        fast.opts.set("plot_type", pl.VOLCANO)
+        win.refresh()
+        if len(calls) != n + 3:
+            raise RuntimeError("A volcano plot ran the two-way ANOVA")
+        fast.opts.set("plot_type", "Grouped bars")
+        # Live update off: changes wait for Update graph
+        win.set_live_update(False)
+        win.timer.stop()
+        fast.opts.controls["y_label"].setText("Waiting")   # as if typed
+        if win.timer.isActive() or not win._pending_update or not win.update_btn.isVisibleTo(win):
+            raise RuntimeError("A change redrew the graph while Live update was off")
+        win.refresh()
+        if win._pending_update or win.last["opts"].y_label != "Waiting":
+            raise RuntimeError("Update graph did not apply the waiting change")
+        fast.opts.controls["y_label"].setText("Live again")
+        win.set_live_update(True)
+        if win.last["opts"].y_label != "Live again" or win.update_btn.isVisibleTo(win):
+            raise RuntimeError("Turning Live update back on did not redraw")
+        # Undo snapshots reuse each table's saved data and still restore it exactly
+        full, _key = win._snapshot()
+        if json.loads(full) != json.loads(json.dumps(win.project_state())):
+            raise RuntimeError("The undo snapshot differs from the project state")
+        win._flush_history()
+        grid.set_cell_text(3, 1, "77")
+        win._flush_history()
+        win.undo()
+        if win.current_table().panel.grid.cell_text(3, 1) == "77":
+            raise RuntimeError("Undo did not restore a cell edit")
+    finally:
+        gui.anova.run_grouped = real_run
+        win.set_live_update(saved_live)
+        win.set_auto_stats(saved_auto)
+    done.append("large tables: cached table reads, styling changes reuse statistics, Run statistics "
+                "on request, volcano plots skip the ANOVA, Live update off and on, fast undo snapshots")
+
     # An unexpected error is reported and logged; PyQt5 would otherwise close the app
     shown = []
     real_exec = QtWidgets.QMessageBox.exec_
@@ -759,7 +845,7 @@ if __name__ == "__main__":
         step("Fonts", fonts)
         for suite in ("test_core", "test_anova", "test_prism", "test_style", "test_palette",
                       "test_prism_bundle", "test_custom_style", "test_features",
-                      "test_graph_types"):
+                      "test_graph_types", "test_performance"):
             step(f"Test suite {suite}", run_suite(suite))
         if has_qt:
             step("Interface (built off screen, every table type exercised)", interface)

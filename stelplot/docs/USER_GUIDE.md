@@ -209,6 +209,8 @@ A complete statistics description usually states: the test (and whether paired o
 | Show tables, results, settings | Cmd+1, Cmd+2, Cmd+3 | Ctrl+1, Ctrl+2, Ctrl+3 |
 | Zoom in, out | Cmd+Plus, Cmd+Minus | Ctrl+Plus, Ctrl+Minus |
 | Default zoom (150%) | Cmd+0 | Ctrl+0 |
+| Update graph (when Live update is off) | Cmd+R | Ctrl+R |
+| Run statistics | Shift+Cmd+R | Shift+Ctrl+R |
 | User guide | Cmd+? | F1 |
 
 ## Troubleshooting
@@ -216,6 +218,8 @@ A complete statistics description usually states: the test (and whether paired o
 **The graph is empty.** Check that the table has numbers (not text), that at least one column is checked under Data on graph, and that values are not all excluded.
 
 **A test will not run.** The results explain why: for example, a t test needs exactly two columns, and two-way ANOVA needs at least two rows and two data sets.
+
+**The app is slow with a large table.** Statistics already rerun only when the data or statistics settings change, so styling a graph should stay quick. If changes still lag, turn off **Live update** (above the graph, or View > Live update) and click **Update graph** (Cmd+R) after a batch of changes. You can also turn off **Run statistics automatically** (above the results, or the Analysis menu) and click **Run statistics** (Shift+Cmd+R) when you want results; until then the graph shows no significance marks and the results say the statistics are waiting. Exporting, Copy results, Copy methods text, and Interpret always run the statistics first. Grouped graphs with more than 80 rows show every few row labels so they stay readable.
 
 **Fonts look different in Illustrator.** STELplot uses Arial when it is installed. Check the Fonts line of `python launch_check.py`.
 
