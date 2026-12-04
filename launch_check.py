@@ -639,6 +639,197 @@ def interface():
     app.processEvents()
     done.append("dark mode, methods text, and preview zoom")
 
+    # v1.9 graphs: volcano, grouped box, arrangements, orientation, right axis, circles, 3D, colors
+    from stelplot import plotting as pl
+    from stelplot import plot3d as p3
+
+    def drawn(label):
+        win.refresh()
+        app.processEvents()
+        text = win.results.toPlainText()
+        if "could not be drawn" in text:
+            raise RuntimeError(f"{label}: {text}")
+        return text
+
+    g = win.add_table("grouped", "Proteomics")
+    g.panel.load_volcano_example()
+    g.opts.set("plot_type", pl.VOLCANO)
+    g.opts.update_enabled()
+    if "Volcano plot:" not in drawn("grouped volcano") or win.last.get("volcano") is None:
+        raise RuntimeError("The grouped volcano plot did not list its results")
+    if g.opts.sections["Volcano plot"].isHidden():
+        raise RuntimeError("Volcano settings are hidden for a volcano plot")
+    if not (win.interpret_text().startswith("Volcano plot") and "higher in WT" not in
+            win.summary_label.text() and "higher in KO" in win.summary_label.text()):
+        raise RuntimeError("Interpret and the summary do not describe the volcano plot")
+    win.save_results_to(os.path.join(out, "volcano.csv"))
+    win.save_figure_to(os.path.join(out, "volcano.svg"))
+    g2 = win.add_table("grouped", "Arrangements")
+    g2.panel.load_example()
+    for pt in (pl.GROUPED_BOX, pl.AREA, pl.BARS_3D):
+        g2.opts.set("plot_type", pt)
+        drawn(pt)
+    g2.opts.set("plot_type", "Grouped bars")
+    for arrangement in pl.ARRANGEMENTS:
+        g2.opts.set("arrangement", arrangement)
+        drawn(arrangement)
+    g2.opts.set("arrangement", "Interleaved")
+    g2.opts.set("orientation", "Horizontal")
+    drawn("horizontal bars")
+    g2.opts.set("orientation", "Vertical")
+    g2.opts.set("plot_type", "Line plot (mean ± error)")
+    drawn("line plot")
+    g2.opts.set("right_series", ["Treated"])
+    drawn("right axis")
+    if win.last["opts"].right_series != ("Treated",) or len(win.fig.axes) != 2:
+        raise RuntimeError("The right Y axis was not drawn")
+    g2.opts.set("plot_type", pl.HEAT_MAP)
+    g2.opts.set("heat_shape", "Circles")
+    drawn("circle heat map")
+    if "Table: Proteomics" not in [g2.opts.controls["circle_color"].itemText(i)
+                                   for i in range(g2.opts.controls["circle_color"].count())]:
+        raise RuntimeError("Other grouped tables are not offered as circle colors")
+    xy = win.add_table("xy", "Volcano XY")
+    xy.panel.load_volcano_example()
+    xy.opts.set("plot_type", pl.VOLCANO)
+    if "PROT" not in drawn("XY volcano"):
+        raise RuntimeError("Row titles did not name the XY volcano points")
+    xy.opts.set("plot_type", pl.AREA)
+    drawn("XY area")
+    d3 = win.add_table("xyz", "3D")
+    d3.panel.load_example()
+    for kind in p3.KINDS_3D:
+        d3.opts.set("plot_type", kind)
+        drawn(kind)
+    d3.opts.set("color_by", p3.COLOR_BY[1])
+    drawn("3D color column")
+    win.save_figure_to(os.path.join(out, "surface.pdf"))
+    col = win.tables[0]
+    win.table_list.setCurrentRow(0)
+    col.panel.load_example()
+    col.opts.set("orientation", "Horizontal")
+    drawn("horizontal column graph")
+    ls.register_palette("Check scheme", ["#7A1F1F", "#E07B39", "#5B8E7D"])
+    win._refresh_style_lists()
+    col.opts.set("palette", "Check scheme")
+    drawn("custom colors")
+    path = os.path.join(out, "v19.stelplot")
+    win.save_project_to(path)
+    ls.remove_palette("Check scheme")
+    win.open_project_file(path)
+    if win.tables[0].opts.get("palette") != "Check scheme" or "Check scheme" not in ls.PALETTES:
+        raise RuntimeError("A custom color scheme did not come back with the project")
+    if [t.kind for t in win.tables][-1] != "xyz" or not win.tables[-2].panel.row_titles:
+        raise RuntimeError("3D tables or XY row titles were not saved in the project")
+    done.append("volcano plots (grouped and XY) with Interpret, grouped box plots, area plots, interleaved, "
+                "separated, stacked, and superimposed bars, horizontal graphs, right Y axis, circle "
+                "heat map, 3D tables (scatter, line, surface, wireframe, bars), custom color schemes")
+
+    # Large tables: cached grid reads, statistics only when needed, Live update switch
+    saved_live, saved_auto = win.live_update_on(), win.auto_stats_on()
+    real_run = gui.anova.run_grouped
+    calls = []
+    gui.anova.run_grouped = lambda *a, **k: calls.append(1) or real_run(*a, **k)
+    try:
+        win.set_live_update(True)
+        win.set_auto_stats(True)
+        fast = win.add_table("grouped")
+        fast.panel.load_example()
+        grid = fast.panel.grid
+        win.refresh()
+        grid.set_cell_text(0, 1, "123")
+        if grid.column_values(1)[0] != 123:
+            raise RuntimeError("An edited cell was not read again")
+        grid._set_excluded(grid.item(0, 1), True)
+        if not np.isnan(grid.column_values(1)[0]) or [0, 1] not in grid.excluded_cells():
+            raise RuntimeError("An excluded cell was still read as a value")
+        grid._set_excluded(grid.item(0, 1), False)
+        n_before = grid.rowCount()
+        grid.setRowCount(n_before + 3)
+        if grid.column_values(1).size != n_before + 3:
+            raise RuntimeError("Added rows were not read")
+        win.refresh()
+        n = len(calls)
+        fast.opts.set("palette", list(ls.PALETTES)[-1])
+        fast.opts.set("y_label", "Styling only")
+        win.refresh()
+        if len(calls) != n:
+            raise RuntimeError("Changing graph styling reran the two-way ANOVA")
+        fast.opts.set("comparisons", "Compare columns within each row")
+        win.refresh()
+        if len(calls) != n + 1:
+            raise RuntimeError("Changing a statistics setting did not rerun the ANOVA")
+        # Statistics on request
+        win.set_auto_stats(False)
+        grid.set_cell_text(1, 1, "50")
+        win.refresh()
+        if len(calls) != n + 1 or "Run statistics" not in win.results.toPlainText() \
+                or not win.run_stats_btn.isVisibleTo(win) or not win._stats_stale:
+            raise RuntimeError("Statistics ran automatically while that was turned off")
+        win.run_statistics()
+        if len(calls) != n + 2 or "ANOVA" not in win.results.toPlainText() or win._stats_stale:
+            raise RuntimeError("Run statistics did not analyze the data")
+        grid.set_cell_text(2, 1, "51")
+        win.refresh()
+        win.copy_results()
+        if len(calls) != n + 3:
+            raise RuntimeError("Copy results used statistics that were out of date")
+        win.set_auto_stats(True)
+        # Volcano plots skip the two-way ANOVA
+        fast.opts.set("plot_type", pl.VOLCANO)
+        win.refresh()
+        if len(calls) != n + 3:
+            raise RuntimeError("A volcano plot ran the two-way ANOVA")
+        fast.opts.set("plot_type", "Grouped bars")
+        # Live update off: changes wait for Update graph
+        win.set_live_update(False)
+        win.timer.stop()
+        fast.opts.controls["y_label"].setText("Waiting")   # as if typed
+        if win.timer.isActive() or not win._pending_update or not win.update_btn.isVisibleTo(win):
+            raise RuntimeError("A change redrew the graph while Live update was off")
+        win.refresh()
+        if win._pending_update or win.last["opts"].y_label != "Waiting":
+            raise RuntimeError("Update graph did not apply the waiting change")
+        fast.opts.controls["y_label"].setText("Live again")
+        win.set_live_update(True)
+        if win.last["opts"].y_label != "Live again" or win.update_btn.isVisibleTo(win):
+            raise RuntimeError("Turning Live update back on did not redraw")
+        # Undo snapshots reuse each table's saved data and still restore it exactly
+        full, _key = win._snapshot()
+        if json.loads(full) != json.loads(json.dumps(win.project_state())):
+            raise RuntimeError("The undo snapshot differs from the project state")
+        win._flush_history()
+        grid.set_cell_text(3, 1, "77")
+        win._flush_history()
+        win.undo()
+        if win.current_table().panel.grid.cell_text(3, 1) == "77":
+            raise RuntimeError("Undo did not restore a cell edit")
+    finally:
+        gui.anova.run_grouped = real_run
+        win.set_live_update(saved_live)
+        win.set_auto_stats(saved_auto)
+    done.append("large tables: cached table reads, styling changes reuse statistics, Run statistics "
+                "on request, volcano plots skip the ANOVA, Live update off and on, fast undo snapshots")
+
+    # An unexpected error is reported and logged; PyQt5 would otherwise close the app
+    shown = []
+    real_exec = QtWidgets.QMessageBox.exec_
+    QtWidgets.QMessageBox.exec_ = lambda box: shown.append(box.informativeText()) or 0
+    try:
+        hook = gui.install_error_handler()
+        try:
+            raise ModuleNotFoundError("No module named 'matplotlib.backends.backend_svg'")
+        except ModuleNotFoundError:
+            hook(*sys.exc_info())
+    finally:
+        QtWidgets.QMessageBox.exec_ = real_exec
+        sys.excepthook = sys.__excepthook__
+    log = gui.error_log_path()
+    if not (shown and "backend_svg" in shown[0] and os.path.exists(log)
+            and "backend_svg" in open(log, encoding="utf-8").read()):
+        raise RuntimeError("An unexpected error was not shown and logged")
+    done.append("unexpected errors shown and logged instead of closing the app")
+
     win.dirty = False
     win.close()
     return f"{', '.join(done)}; test files written to {out}"
@@ -653,7 +844,8 @@ if __name__ == "__main__":
         has_qt = step("PyQt5", pyqt)
         step("Fonts", fonts)
         for suite in ("test_core", "test_anova", "test_prism", "test_style", "test_palette",
-                      "test_prism_bundle", "test_custom_style", "test_features"):
+                      "test_prism_bundle", "test_custom_style", "test_features",
+                      "test_graph_types", "test_performance"):
             step(f"Test suite {suite}", run_suite(suite))
         if has_qt:
             step("Interface (built off screen, every table type exercised)", interface)
